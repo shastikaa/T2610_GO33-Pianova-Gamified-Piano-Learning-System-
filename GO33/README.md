@@ -69,7 +69,7 @@ Before deploying, set these environment variables in your hosting panel:
 - `PIANOVA_SMTP_USE_TLS=1` only when your SMTP provider requires STARTTLS.
 - `PIANOVA_ALLOW_LOCAL_OTP_FALLBACK=0`: do not show OTP codes on the page in production. Set to `1` only for temporary demos when email delivery is blocked.
 - `PIANOVA_SECURE_COOKIES=1` when serving over HTTPS.
-- If your host blocks SMTP and shows `[Errno 101] Network is unreachable`, use Resend instead: set `PIANOVA_RESEND_API_KEY` and optionally `MAIL_FROM=Pianova <noreply@pianova.my>`. When `PIANOVA_RESEND_API_KEY` is present, the app sends OTP through Resend over HTTPS instead of Gmail SMTP.
+- If your host blocks SMTP and shows `[Errno 101] Network is unreachable`, use Resend instead: set `RESEND_API_KEY` and optionally `MAIL_FROM=Pianova <noreply@pianova.my>`. When `RESEND_API_KEY` is present, the app sends OTP through Resend over HTTPS instead of Gmail SMTP.
 - Auth API origins are explicitly allowlisted for `https://pianova.my`, `https://www.pianova.my`, and `https://t2610-go33-pianova-gamified-piano.onrender.com`. If additional origins are needed, add them to `PIANOVA_AUTH_ALLOWED_ORIGINS` as a comma-separated list.
 
 Optional OTP tuning:

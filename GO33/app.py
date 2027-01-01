@@ -8,7 +8,7 @@ import smtplib
 import ssl
 import time
 from urllib.parse import urlencode, urlparse
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from email.message import EmailMessage
 from hashlib import sha256
@@ -493,13 +493,41 @@ def build_verification_email_text(code):
     )
 
 
+def get_resend_api_key():
+    # RESEND_API_KEY is the current Render setting; retain the old name for
+    # deployments that have not migrated their environment variable yet.
+    return (os.getenv('RESEND_API_KEY', '').strip()
+            or os.getenv('PIANOVA_RESEND_API_KEY', '').strip())
+
+
+def safe_resend_error_detail(error_body):
+    try:
+        error_data = json.loads(error_body)
+    except (TypeError, ValueError):
+        return 'Resend returned an unreadable error response.'
+
+    if not isinstance(error_data, dict):
+        return 'Resend returned an unexpected error response.'
+
+    detail = ' '.join(
+        str(error_data[key])
+        for key in ('name', 'code', 'statusCode', 'message')
+        if error_data.get(key) is not None
+    )
+    detail = re.sub(r'\b[^\s@]+@[^\s@]+\b', '[redacted-email]', detail)
+    detail = re.sub(r'\bre_[A-Za-z0-9_-]{8,}\b', '[redacted-key]', detail)
+    detail = re.sub(r'\b\d{6}\b', '[redacted-code]', detail)
+    return detail[:300] or 'Resend did not provide an error message.'
+
+
 def send_verification_email_with_resend(recipient_email, code):
-    resend_api_key = os.getenv('PIANOVA_RESEND_API_KEY', '').strip()
+    resend_api_key = get_resend_api_key()
     mail_from = os.getenv('MAIL_FROM', 'Pianova <noreply@pianova.my>').strip()
     mail_from = mail_from or 'Pianova <noreply@pianova.my>'
 
     if not resend_api_key:
-        raise RuntimeError('Resend is not configured. Set PIANOVA_RESEND_API_KEY.')
+        app.logger.error('Resend OTP delivery selected but no Resend API key is configured.')
+        raise RuntimeError('Resend is not configured. Set RESEND_API_KEY.')
 
     payload = json.dumps({
         'from': mail_from,
@@ -520,14 +548,25 @@ def send_verification_email_with_resend(recipient_email, code):
     try:
         with urlopen(request, timeout=20) as response:
             if response.status >= 400:
+                app.logger.error('Resend OTP request failed with HTTP status %s.', response.status)
                 raise RuntimeError(f'Resend email send failed with status {response.status}.')
+            app.logger.info('Resend accepted OTP email request (HTTP status %s).', response.status)
     except HTTPError as error:
         error_body = error.read().decode('utf-8', errors='replace')
-        raise RuntimeError(f'Resend email send failed with status {error.code}: {error_body}') from error
+        detail = safe_resend_error_detail(error_body)
+        app.logger.error('Resend rejected OTP email request (HTTP status %s): %s', error.code, detail)
+        raise RuntimeError(f'Resend rejected the email request (HTTP status {error.code}).') from error
+    except URLError as error:
+        reason_type = type(error.reason).__name__
+        app.logger.error('Could not reach Resend while sending OTP email (reason type: %s).', reason_type)
+        raise RuntimeError('Could not connect to Resend. Check the server network and try again.') from error
+    except (TimeoutError, OSError) as error:
+        app.logger.error('Resend OTP request failed due to a network error (%s).', type(error).__name__)
+        raise RuntimeError('Resend email request failed due to a network error.') from error
 
 
 def send_verification_email(recipient_email, code):
-    if os.getenv('PIANOVA_RESEND_API_KEY', '').strip():
+    if get_resend_api_key():
         send_verification_email_with_resend(recipient_email, code)
         return
 
@@ -797,7 +836,7 @@ def send_auth_code_api():
     try:
         send_verification_email(email, code)
     except Exception as error:
-        app.logger.exception('OTP email delivery failed for %s', email)
+        app.logger.exception('OTP email delivery failed.')
         if ALLOW_LOCAL_OTP_FALLBACK:
             return {
                 'message': f'Email delivery failed. Temporary OTP: {code}',

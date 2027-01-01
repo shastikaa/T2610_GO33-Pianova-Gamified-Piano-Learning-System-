@@ -500,24 +500,22 @@ def get_resend_api_key():
             or os.getenv('PIANOVA_RESEND_API_KEY', '').strip())
 
 
-def safe_resend_error_detail(error_body):
-    try:
-        error_data = json.loads(error_body)
-    except (TypeError, ValueError):
-        return 'Resend returned an unreadable error response.'
-
-    if not isinstance(error_data, dict):
-        return 'Resend returned an unexpected error response.'
-
-    detail = ' '.join(
-        str(error_data[key])
-        for key in ('name', 'code', 'statusCode', 'message')
-        if error_data.get(key) is not None
+def safe_resend_error_detail(error_body, api_key='', recipient_email='', otp_code=''):
+    # Preserve the provider response for diagnosis while removing sensitive
+    # values that could appear in an echoed request or error message.
+    detail = str(error_body or '').strip() or 'Resend returned an empty error response.'
+    for secret_value in (api_key, recipient_email, otp_code):
+        if secret_value:
+            detail = detail.replace(secret_value, '[redacted]')
+    detail = re.sub(
+        r'(?i)(authorization\s*[:=]\s*bearer\s+)[^\s,"}]+',
+        r'\1[redacted]',
+        detail,
     )
     detail = re.sub(r'\b[^\s@]+@[^\s@]+\b', '[redacted-email]', detail)
     detail = re.sub(r'\bre_[A-Za-z0-9_-]{8,}\b', '[redacted-key]', detail)
     detail = re.sub(r'\b\d{6}\b', '[redacted-code]', detail)
-    return detail[:300] or 'Resend did not provide an error message.'
+    return detail[:2000]
 
 
 def send_verification_email_with_resend(recipient_email, code):
@@ -553,9 +551,16 @@ def send_verification_email_with_resend(recipient_email, code):
             app.logger.info('Resend accepted OTP email request (HTTP status %s).', response.status)
     except HTTPError as error:
         error_body = error.read().decode('utf-8', errors='replace')
-        detail = safe_resend_error_detail(error_body)
-        app.logger.error('Resend rejected OTP email request (HTTP status %s): %s', error.code, detail)
-        raise RuntimeError(f'Resend rejected the email request (HTTP status {error.code}).') from error
+        detail = safe_resend_error_detail(error_body, resend_api_key, recipient_email, code)
+        app.logger.error(
+            'Resend rejected OTP email request (HTTP status %s); sanitized response body: %s',
+            error.code,
+            detail,
+        )
+        raise RuntimeError(
+            f'Resend rejected the email request (HTTP status {error.code}); '
+            f'sanitized response body: {detail}'
+        ) from error
     except URLError as error:
         reason_type = type(error.reason).__name__
         app.logger.error('Could not reach Resend while sending OTP email (reason type: %s).', reason_type)

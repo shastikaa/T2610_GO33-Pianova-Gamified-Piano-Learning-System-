@@ -539,6 +539,8 @@ def send_verification_email_with_resend(recipient_email, code):
         headers={
             'Authorization': f'Bearer {resend_api_key}',
             'Content-Type': 'application/json',
+            'Accept': 'application/json',
+            'User-Agent': 'Pianova-OTP/1.0',
         },
         method='POST',
     )

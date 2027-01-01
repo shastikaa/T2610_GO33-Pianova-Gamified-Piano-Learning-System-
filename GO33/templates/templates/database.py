@@ -241,6 +241,17 @@ def _create_tables(cursor):
         """
     )
 
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS auth_verifications (
+            email TEXT NOT NULL,
+            purpose TEXT NOT NULL CHECK(purpose IN ('register', 'reset')),
+            verified_at INTEGER NOT NULL,
+            PRIMARY KEY (email, purpose)
+        )
+        """
+    )
+
 
 def _ensure_backward_compatibility_columns(cursor):
     # Older DB files may have created minimal versions of these tables.
@@ -662,6 +673,39 @@ def purge_expired_auth_codes(oldest_allowed_created_at):
     db.execute(
         "DELETE FROM auth_codes WHERE created_at < ?",
         (int(oldest_allowed_created_at),),
+    )
+    db.commit()
+
+
+def store_auth_verification(email, purpose, verified_at):
+    db = get_db()
+    db.execute(
+        """
+        INSERT INTO auth_verifications (email, purpose, verified_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(email, purpose) DO UPDATE SET verified_at = excluded.verified_at
+        """,
+        (email, purpose, int(verified_at)),
+    )
+    db.commit()
+
+
+def has_fresh_auth_verification(email, purpose, oldest_allowed_verified_at):
+    row = get_db().execute(
+        """
+        SELECT 1 FROM auth_verifications
+        WHERE email = ? AND purpose = ? AND verified_at >= ?
+        """,
+        (email, purpose, int(oldest_allowed_verified_at)),
+    ).fetchone()
+    return row is not None
+
+
+def delete_auth_verification(email, purpose):
+    db = get_db()
+    db.execute(
+        "DELETE FROM auth_verifications WHERE email = ? AND purpose = ?",
+        (email, purpose),
     )
     db.commit()
 

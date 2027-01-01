@@ -14,6 +14,7 @@ from email.message import EmailMessage
 from hashlib import sha256
 
 from flask import Flask, flash, redirect, render_template, request, session, url_for
+from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from templates.templates.database import (
@@ -24,6 +25,7 @@ from templates.templates.database import (
     admin_reset_user_password,
     create_user,
     delete_auth_code,
+    delete_auth_verification,
     fetch_user_by_email,
     fetch_user_by_username,
     get_auth_code_entry,
@@ -43,6 +45,7 @@ from templates.templates.database import (
     get_recent_scores,
     get_registered_users,
     get_user_metrics,
+    has_fresh_auth_verification,
     get_weekly_practice_hours,
     increment_auth_code_attempts,
     init_app as init_database_app,
@@ -53,6 +56,7 @@ from templates.templates.database import (
     save_lesson_checkpoint,
     save_progress,
     store_auth_code,
+    store_auth_verification,
     save_task_progress,
 )
 
@@ -101,6 +105,7 @@ app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 app.config['SESSION_COOKIE_SECURE'] = env_flag('PIANOVA_SECURE_COOKIES', False)
 app.jinja_env.auto_reload = True
+app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1, x_host=1)
 init_database_app(app)
 
 # Resume checkpoints by default. Set PIANOVA_FORCE_START_FROM_BEGINNING=1 to force fresh starts.
@@ -112,7 +117,12 @@ ADMIN_LOGIN_PASSWORD = 'admin123'
 DATABASE_VIEW_KEY = os.getenv('PIANOVA_DATABASE_VIEW_KEY', ADMIN_LOGIN_PASSWORD).strip()
 
 PASSWORD_MIN_LENGTH = int(os.getenv('PIANOVA_PASSWORD_MIN_LENGTH', '8'))
-AUTH_ALLOWED_ORIGINS = {
+DEFAULT_AUTH_ALLOWED_ORIGINS = {
+    'https://pianova.my',
+    'https://www.pianova.my',
+    'https://t2610-go33-pianova-gamified-piano.onrender.com',
+}
+AUTH_ALLOWED_ORIGINS = DEFAULT_AUTH_ALLOWED_ORIGINS | {
     origin.strip().rstrip('/')
     for origin in os.getenv('PIANOVA_AUTH_ALLOWED_ORIGINS', '').split(',')
     if origin.strip()
@@ -171,8 +181,6 @@ def is_auth_origin_allowed(origin):
     if normalized_origin == 'null':
         return ALLOW_NULL_ORIGIN or is_request_to_local_app()
     if is_same_app_origin(normalized_origin) or is_local_browser_origin(normalized_origin):
-        return True
-    if '*' in AUTH_ALLOWED_ORIGINS:
         return True
     return normalized_origin in AUTH_ALLOWED_ORIGINS
 
@@ -487,7 +495,7 @@ def build_verification_email_text(code):
 
 def send_verification_email_with_resend(recipient_email, code):
     resend_api_key = os.getenv('PIANOVA_RESEND_API_KEY', '').strip()
-    resend_from = os.getenv('PIANOVA_RESEND_FROM', '').strip()
+    resend_from = os.getenv('PIANOVA_RESEND_FROM', 'noreply@pianova.my').strip() or 'noreply@pianova.my'
 
     if not resend_api_key or not resend_from:
         raise RuntimeError('Resend is not configured. Set PIANOVA_RESEND_API_KEY and PIANOVA_RESEND_FROM.')
@@ -572,23 +580,10 @@ def cleanup_expired_auth_codes(now_ts):
     purge_expired_auth_codes(int(now_ts) - AUTH_CODE_TTL_SECONDS)
 
 
-def has_fresh_verified_email(session_email_key, session_time_key, email, now_ts=None):
-    now_ts = now_ts or time.time()
-    if session.get(session_email_key) != email:
-        return False
-
-    verified_at = int(session.get(session_time_key, 0))
-    if verified_at <= 0:
-        session.pop(session_email_key, None)
-        session.pop(session_time_key, None)
-        return False
-
-    if now_ts - verified_at > AUTH_VERIFIED_SESSION_TTL_SECONDS:
-        session.pop(session_email_key, None)
-        session.pop(session_time_key, None)
-        return False
-
-    return True
+def has_fresh_verified_email(email, purpose, now_ts=None):
+    now_ts = int(now_ts or time.time())
+    oldest_allowed = now_ts - AUTH_VERIFIED_SESSION_TTL_SECONDS
+    return has_fresh_auth_verification(email, purpose, oldest_allowed)
 
 
 @app.route('/')
@@ -675,11 +670,12 @@ def register():
             flash('That email is already registered.', 'error')
             return render_template('register.html')
 
-        if not has_fresh_verified_email('verified_email', 'verified_at', email):
+        if not has_fresh_verified_email(email, AUTH_CODE_PURPOSE_REGISTER):
             flash('Please verify your email with the OTP before creating your account.', 'error')
             return render_template('register.html')
 
         create_user(username, generate_password_hash(password), 'user', email=email)
+        delete_auth_verification(email, AUTH_CODE_PURPOSE_REGISTER)
         created_user = fetch_user_by_username(username)
 
         if created_user is None:
@@ -740,11 +736,12 @@ def forgot_password():
             flash('That email does not match the username.', 'error')
             return render_template('forgot_password.html')
 
-        if not has_fresh_verified_email('reset_verified_email', 'reset_verified_at', email):
+        if not has_fresh_verified_email(email, AUTH_CODE_PURPOSE_RESET):
             flash('Please verify your email with the OTP before resetting your password.', 'error')
             return render_template('forgot_password.html')
 
         reset_password(username, generate_password_hash(new_password))
+        delete_auth_verification(email, AUTH_CODE_PURPOSE_RESET)
         session.pop('reset_verified_email', None)
         session.pop('reset_verified_at', None)
         flash('Password reset successfully. You can now log in.', 'success')
@@ -811,6 +808,7 @@ def send_auth_code_api():
             'detail': str(error) if app.debug else '',
         }, 500
 
+    delete_auth_verification(email, purpose)
     return {'message': 'Verification code sent successfully.'}
 
 
@@ -861,12 +859,7 @@ def verify_auth_code_api():
         return {'message': 'Invalid verification code.'}, 400
 
     delete_auth_code(email, purpose)
-    if purpose == AUTH_CODE_PURPOSE_RESET:
-        session['reset_verified_email'] = email
-        session['reset_verified_at'] = int(now_ts)
-    else:
-        session['verified_email'] = email
-        session['verified_at'] = int(now_ts)
+    store_auth_verification(email, purpose, int(now_ts))
 
     return {'message': 'Email verified successfully.'}
 

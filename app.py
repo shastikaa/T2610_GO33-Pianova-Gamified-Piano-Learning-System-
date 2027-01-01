@@ -495,13 +495,14 @@ def build_verification_email_text(code):
 
 def send_verification_email_with_resend(recipient_email, code):
     resend_api_key = os.getenv('PIANOVA_RESEND_API_KEY', '').strip()
-    resend_from = os.getenv('PIANOVA_RESEND_FROM', 'noreply@pianova.my').strip() or 'noreply@pianova.my'
+    mail_from = os.getenv('MAIL_FROM', 'Pianova <noreply@pianova.my>').strip()
+    mail_from = mail_from or 'Pianova <noreply@pianova.my>'
 
-    if not resend_api_key or not resend_from:
-        raise RuntimeError('Resend is not configured. Set PIANOVA_RESEND_API_KEY and PIANOVA_RESEND_FROM.')
+    if not resend_api_key:
+        raise RuntimeError('Resend is not configured. Set PIANOVA_RESEND_API_KEY.')
 
     payload = json.dumps({
-        'from': resend_from,
+        'from': mail_from,
         'to': [recipient_email],
         'subject': 'Pianova Verification Code',
         'text': build_verification_email_text(code),
